@@ -83,9 +83,15 @@ def search(config: AppConfig, **options: "Unpack[Options]"):
             for search_result in search_results.results
         }
 
-        selected_anime_title = selector.choose(
-            "Select Anime", list(_search_results.keys())
-        )
+        if config.general.auto_select_anime_result:
+            selected_anime_title = _best_match(
+                list(_search_results.keys()), anime_title
+            )
+            feedback.info(f"Auto-selecting best match: {selected_anime_title}")
+        else:
+            selected_anime_title = selector.choose(
+                "Select Anime", list(_search_results.keys())
+            )
         if not selected_anime_title:
             raise ViuError("No title selected")
         anime_result = _search_results[selected_anime_title]
@@ -131,6 +137,13 @@ def search(config: AppConfig, **options: "Unpack[Options]"):
             stream_anime(
                 config, provider, selector, feedback, anime, episode, anime_title
             )
+
+
+def _best_match(titles: list[str], query: str) -> str:
+    """Return the provider title closest to what the user typed."""
+    from ...core.utils.fuzzy import fuzz
+
+    return max(titles, key=lambda title: fuzz.ratio(title.lower(), query.lower()))
 
 
 def stream_anime(
