@@ -490,6 +490,11 @@ class MpvIPCPlayer(BaseIPCPlayer):
         elif event == "file-loaded":
             time.sleep(0.1)
             self._configure_player()
+        elif event == "end-file" and message.get("reason") == "eof":
+            # Only a file that played to its end advances; "stop" is also sent
+            # when we replace the file ourselves (next/previous/reload).
+            if self.stream_config.auto_next and not self.player_fetching:
+                self._auto_next_episode()
         elif event:
             logger.debug(f"MPV event: {event}")
 
@@ -500,13 +505,6 @@ class MpvIPCPlayer(BaseIPCPlayer):
             self.player_state.stop_time_secs = data
         elif name == "duration" and isinstance(data, (int, float)):
             self.player_state.total_time_secs = data
-        elif name == "percent-pos" and isinstance(data, (int, float)):
-            if (
-                self.stream_config.auto_next
-                and data >= self.stream_config.episode_complete_at
-                and not self.player_fetching
-            ):
-                self._auto_next_episode()
 
     def _handle_client_message(self, message: Dict[str, Any]):
         args = message.get("args", [])
