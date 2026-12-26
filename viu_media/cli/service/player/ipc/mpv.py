@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from .....core.config.model import StreamConfig
 from .....core.exceptions import ViuError
 from .....core.utils import formatter
+from .....libs.aniskip import SkipInterval, fetch_skip_intervals, find_mal_id
 from .....libs.media_api.types import MediaItem
 from .....libs.player.base import BasePlayer
 from .....libs.player.params import PlayerParams
@@ -31,6 +32,11 @@ from ...registry import MediaRegistryService
 from .base import BaseIPCPlayer
 
 logger = logging.getLogger(__name__)
+
+# How long the position must stay put after a seek before auto-skip acts.
+# Holding an arrow key sends a seek every ~50 ms; acting mid-scrub would let
+# the remaining key repeats carry playback past the skip target.
+SKIP_SEEK_SETTLE_SECS = 0.75
 
 
 class MPVIPCError(ViuError):
@@ -318,6 +324,14 @@ class MpvIPCPlayer(BaseIPCPlayer):
         self.socket_path: Optional[str] = None
         self._fetch_thread: Optional[threading.Thread] = None
         self._fetch_result_queue: Queue = Queue()
+        # Opening/ending skipping (stream.auto_skip)
+        self._skip_episode: Optional[str] = None
+        self._skip_intervals: List[SkipInterval] = []
+        self._skipped: set[SkipInterval] = set()
+        self._skip_result_queue: Queue = Queue()
+        self._mal_id: Optional[int] = None
+        self._mal_id_looked_up = False
+        self._last_seek_at = 0.0
 
     def play(
         self,
@@ -425,11 +439,18 @@ class MpvIPCPlayer(BaseIPCPlayer):
                 "Toggle Translation",
             ),
             "shift+r": ("script-message viu-reload-episode", "Reload Episode"),
+            "shift+k": (
+                "script-message viu-toggle-auto-skip",
+                "Toggle Auto-Skip",
+            ),
         }
         for key, (command, description) in key_bindings.items():
             self._bind_key(key, command, description)
 
-        self._show_text("nviu IPC: Shift+N=Next, Shift+P=Prev, Shift+R=Reload", 3000)
+        self._show_text(
+            "nviu IPC: Shift+N=Next, Shift+P=Prev, Shift+R=Reload, Shift+K=Auto-skip",
+            3000,
+        )
 
     def _setup_message_handlers(self):
         self.message_handlers.update(
@@ -438,6 +459,7 @@ class MpvIPCPlayer(BaseIPCPlayer):
                 "viu-previous-episode": self._previous_episode,
                 "viu-reload-episode": self._reload_episode,
                 "viu-toggle-auto-next": self._toggle_auto_next,
+                "viu-toggle-auto-skip": self._toggle_auto_skip,
                 "viu-toggle-translation": self._toggle_translation_type,
                 "select-episode": self._handle_select_episode,
                 "select-server": self._handle_select_server,
@@ -474,8 +496,18 @@ class MpvIPCPlayer(BaseIPCPlayer):
                 except Empty:
                     pass
 
+                try:
+                    episode, intervals = self._skip_result_queue.get(block=False)
+                    if episode == self.player_state.episode:
+                        self._skip_intervals = intervals
+                except Empty:
+                    pass
+
                 if should_stop:
                     break
+                # Also checked here, not only on time-pos updates, so landing
+                # in an opening while paused still skips once seeking settles.
+                self._skip_if_inside_interval(self.player_state.stop_time_secs)
                 time.sleep(0.05)
 
         except KeyboardInterrupt:
@@ -489,7 +521,11 @@ class MpvIPCPlayer(BaseIPCPlayer):
             self._handle_client_message(message)
         elif event == "file-loaded":
             time.sleep(0.1)
+            # A (re)loaded file plays from the start, so skip its parts again.
+            self._skipped.clear()
             self._configure_player()
+        elif event == "seek":
+            self._last_seek_at = time.monotonic()
         elif event == "end-file" and message.get("reason") == "eof":
             # Only a file that played to its end advances; "stop" is also sent
             # when we replace the file ourselves (next/previous/reload).
@@ -503,8 +539,10 @@ class MpvIPCPlayer(BaseIPCPlayer):
         data = message.get("data")
         if name == "time-pos" and isinstance(data, (int, float)):
             self.player_state.stop_time_secs = data
+            self._skip_if_inside_interval(data)
         elif name == "duration" and isinstance(data, (int, float)):
             self.player_state.total_time_secs = data
+            self._request_skip_intervals(data)
 
     def _handle_client_message(self, message: Dict[str, Any]):
         args = message.get("args", [])
@@ -670,6 +708,68 @@ class MpvIPCPlayer(BaseIPCPlayer):
             self._load_current_stream()
         else:
             self._show_text(f"Error: {result['message']}")
+
+    def _request_skip_intervals(self, duration: float):
+        """Look up skip times once per episode, in the background."""
+        episode = self.player_state.episode
+        if not self.stream_config.auto_skip or self._skip_episode == episode:
+            return
+        self._skip_episode = episode
+        self._skip_intervals = []
+        self._skipped.clear()
+        threading.Thread(
+            target=self._fetch_skip_intervals_task,
+            args=(episode, duration),
+            daemon=True,
+        ).start()
+
+    def _fetch_skip_intervals_task(self, episode: str, duration: float):
+        try:
+            if not self._mal_id_looked_up:
+                self._mal_id_looked_up = True
+                if self.media_item and self.media_item.id_mal:
+                    self._mal_id = self.media_item.id_mal
+                else:
+                    title = self.anime.title if self.anime else self.player_state.query
+                    self._mal_id = find_mal_id(title)
+            if self._mal_id is None:
+                logger.info("No MyAnimeList id found; can't look up skip times.")
+                return
+            intervals = fetch_skip_intervals(self._mal_id, episode, duration)
+            logger.info(f"Skip times for episode {episode}: {intervals}")
+            self._skip_result_queue.put((episode, intervals))
+        except Exception as e:
+            logger.error(f"Skip time lookup failed: {e}")
+
+    def _skip_if_inside_interval(self, position: float):
+        """Skip an opening or ending the first time playback settles inside it.
+
+        Positions passed through while scrubbing don't count; only where the
+        user lands does. After one skip, the part plays if the user returns
+        to it, so it can still be watched or a wrong timestamp worked around.
+        """
+        if not self.stream_config.auto_skip or not self.ipc_client:
+            return
+        if time.monotonic() - self._last_seek_at < SKIP_SEEK_SETTLE_SECS:
+            return
+        for interval in self._skip_intervals:
+            if interval in self._skipped:
+                continue
+            # Leave a little room so a skip that lands on the interval's end
+            # doesn't fire again.
+            if interval.start <= position < interval.end - 1:
+                self._skipped.add(interval)
+                self.ipc_client.send_command(["seek", interval.end, "absolute"])
+                self._show_text(f"Skipped {interval.kind}")
+                return
+
+    def _toggle_auto_skip(self):
+        self.stream_config.auto_skip = not self.stream_config.auto_skip
+        if self.stream_config.auto_skip and self.player_state.total_time_secs:
+            self._request_skip_intervals(self.player_state.total_time_secs)
+        self._show_text(
+            f"Auto-skip {'enabled' if self.stream_config.auto_skip else 'disabled'}"
+        )
 
     def _next_episode(self):
         self._get_episode("next")
